@@ -354,6 +354,26 @@ function harness(o: { panes?: Pane[]; send?: (paneId: number, text: string) => P
 }
 
 describe('slack: pont', () => {
+  it('rejoue le @kova du 05/12 08:36 (fil, mention puis nom de session) : livre a claap-agent', async () => {
+    const h = harness();
+    await h.bridge.handleEnvelope({
+      team_id: TEAM,
+      event_id: 'Ev-20261205-0836',
+      event: {
+        type: 'app_mention',
+        user: ROBIN,
+        channel: 'C05E0EC8W0G',
+        ts: '1796456174.504459',
+        thread_ts: '1796398145.353109',
+        text: `<@${BOT}> claap-agent can you create a ticket for this?`,
+      },
+    });
+    assert.equal(h.sent.length, 1);
+    assert.equal(h.sent[0]?.paneId, 1);
+    assert.match(h.sent[0]?.text ?? '', /^can you create a ticket for this\?\n\n\[Slack, from Robin, channel C05E0EC8W0G, thread 1796398145\.353109\./);
+    assert.deepEqual(h.calls, [{ op: 'react', args: ['C05E0EC8W0G', '1796456174.504459', REACT.delivered] }]);
+  });
+
   it('livre, reagit, puis poste la reponse du tour dans le fil et bascule la reaction', async () => {
     const h = harness();
     await h.mention('claap-agent regarde <@U2> mes mails');

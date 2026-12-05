@@ -36,6 +36,7 @@ import { BIND_RESCAN_MS, currentBinds } from './security/bind.js';
 import {
   CERT_CHECK_INTERVAL_MS,
   CertificateError,
+  waitForCertificate,
   certExpiresAt,
   ensureCertificate,
   sameMaterial,
@@ -506,18 +507,24 @@ async function run(): Promise<void> {
     );
     process.exit(2);
   }
-  let tls: TlsMaterial;
-  try {
-    tls = ensureCertificate(config.tsDns);
-  } catch (e) {
-    // Echec propre et explicite : sans certificat il n'y a pas d'ecoute possible, mais
-    // le daemon ne doit pas rendre une trace d'appel a Robin.
-    const message = e instanceof CertificateError ? e.message : (e as Error).message;
-    logger.error('certificat TLS indisponible', { err: message });
-    process.stderr.write(`${message}\n`);
-    ipc.stop();
-    process.exit(3);
-  }
+  // Sans certificat, pas d'ecoute HTTPS, mais on ne sort plus : le pont Slack, l'IPC Kova
+  // et les notifications tournent deja et n'en dependent pas. On reessaie chaque minute
+  // et on journalise le premier echec puis un sur dix (`waitForCertificate`).
+  const certTsDns = config.tsDns;
+  const tlsOrNull = await waitForCertificate({
+    ensure: () => ensureCertificate(certTsDns),
+    onFail: (message, attempt) => {
+      if (attempt !== 1 && attempt % 10 !== 0) return;
+      logger.error('certificat TLS indisponible, pont Slack et IPC Kova maintenus, nouvel essai dans 1 min', {
+        err: message,
+        attempt,
+      });
+      if (attempt === 1) process.stderr.write(`${message}\n`);
+    },
+  });
+  if (!tlsOrNull) return;
+  let tls: TlsMaterial = tlsOrNull;
+  logger.info('certificat TLS disponible', { tsDns: certTsDns });
   const servers = new Map<string, FastifyInstance>();
 
   const reconcileBinds = async (): Promise<void> => {

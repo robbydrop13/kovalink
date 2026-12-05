@@ -69,20 +69,36 @@ export function sameMaterial(a: TlsMaterial, b: TlsMaterial): boolean {
  * plus d'epinglage SPKI, plus de module natif Swift, `fetch` et `WebSocket` standards.
  * La cle privee n'est jamais regeneree, `tailscale cert` la reutilise.
  */
-export function ensureCertificate(tsDns: string, force = false): TlsMaterial {
+export interface EnsureOptions {
+  /** Binaire `tailscale` (tests). Par defaut, celui trouve sur la machine. */
+  bin?: string | null;
+  /** Seuil de reemission en jours (tests). Par defaut `RENEW_BELOW_DAYS`. */
+  renewBelowDays?: number;
+}
+
+export function ensureCertificate(tsDns: string, force = false, opts: EnsureOptions = {}): TlsMaterial {
   mkdirSync(paths.certDir(), { recursive: true, mode: 0o700 });
   const certPath = paths.certFile();
   const keyPath = paths.keyFile();
 
   const wrongName = existsSync(certPath) && !coversName(certPath, tsDns);
-  const needs =
-    force || !existsSync(certPath) || wrongName || daysUntilExpiry(certPath) < RENEW_BELOW_DAYS;
+  const daysLeft = existsSync(certPath) ? daysUntilExpiry(certPath) : -1;
+  const needs = force || !existsSync(certPath) || wrongName || daysLeft < (opts.renewBelowDays ?? RENEW_BELOW_DAYS);
+  // Un certificat encore valide pour ce nom suffit a servir : un renouvellement anticipe
+  // qui echoue ne doit pas arreter le daemon (05/12/2026 : `tailscale cert` refusait le
+  // nom, le certificat valait encore 22 jours, kovalinkd sortait en 3 toutes les 10 s et
+  // le pont Slack, jamais connecte, a perdu un @kova de Robin).
+  const usable = existsSync(certPath) && existsSync(keyPath) && !wrongName && daysLeft > 0;
   if (needs) {
     if (wrongName) {
       logger.info('certificat emis pour un autre nom, reemission', { tsDns });
     }
-    const bin = tailscaleBin();
+    const bin = opts.bin === undefined ? tailscaleBin() : opts.bin;
     if (!bin) {
+      if (usable) {
+        logger.warn('tailscale introuvable, certificat actuel conserve', { tsDns, daysLeft: Math.floor(daysLeft) });
+        return { key: readFileSync(keyPath), cert: readFileSync(certPath) };
+      }
       throw new CertificateError(
         [
           'Tailscale est introuvable sur cette machine.',
@@ -108,9 +124,13 @@ export function ensureCertificate(tsDns: string, force = false): TlsMaterial {
             `puis relance kovalinkd.`,
           ].join(' ')
         : `Verifie que ${tsDns} est bien le nom MagicDNS de ce Mac (tailscale status).`;
-      throw new CertificateError(
-        `tailscale cert a echoue pour ${tsDns}. ${hint}${stderr ? ` Detail : ${stderr}` : ''}`,
-      );
+      const message = `tailscale cert a echoue pour ${tsDns}. ${hint}${stderr ? ` Detail : ${stderr}` : ''}`;
+      if (!usable) throw new CertificateError(message);
+      logger.warn('renouvellement du certificat en echec, certificat actuel conserve', {
+        tsDns,
+        daysLeft: Math.floor(daysLeft),
+        err: message,
+      });
     }
   }
 
@@ -118,4 +138,36 @@ export function ensureCertificate(tsDns: string, force = false): TlsMaterial {
     logger.warn('la cle TLS n est pas en 0600', { keyPath });
   }
   return { key: readFileSync(keyPath), cert: readFileSync(certPath) };
+}
+
+/** Delai entre deux essais de certificat quand le daemon demarre sans. */
+export const CERT_RETRY_MS = 60_000;
+
+export interface WaitCertDeps {
+  ensure: () => TlsMaterial;
+  /** Appele a chaque echec, avec le numero d'essai (1, 2, ...). */
+  onFail: (err: string, attempt: number) => void;
+  sleep?: (ms: number) => Promise<void>;
+  intervalMs?: number;
+  /** Vrai quand l'attente doit cesser (arret demande) : la promesse rend alors `null`. */
+  stopped?: () => boolean;
+}
+
+/**
+ * Attend un certificat sans quitter le processus. Sans certificat il n'y a pas d'ecoute
+ * HTTPS, mais le reste du daemon (pont Slack, IPC Kova, notifications) n'en depend pas :
+ * sortir en 3 laissait launchd relancer kovalinkd toutes les 10 s, et le pont Slack ne se
+ * connectait jamais (05/12/2026, tailnet bascule, 155 sorties, un @kova perdu).
+ */
+export async function waitForCertificate(d: WaitCertDeps): Promise<TlsMaterial | null> {
+  const sleep = d.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  for (let attempt = 1; ; attempt++) {
+    if (d.stopped?.()) return null;
+    try {
+      return d.ensure();
+    } catch (e) {
+      d.onFail(e instanceof CertificateError ? e.message : (e as Error).message, attempt);
+    }
+    await sleep(d.intervalMs ?? CERT_RETRY_MS);
+  }
 }
