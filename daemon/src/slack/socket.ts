@@ -6,6 +6,7 @@ import { SocketModeClient } from '@slack/socket-mode';
 import { WebClient } from '@slack/web-api';
 import { logger } from '../logger.js';
 import { SlackBridge, type BridgeDeps, type SlackApi } from './bridge.js';
+import { runCatchUp, SeenStore, type HistoryMessage, type SearchMatch } from './catchup.js';
 import type { SlackEnvelope } from './logic.js';
 
 export const KEYCHAIN_SERVICE = 'kovalink-slack';
@@ -113,6 +114,78 @@ async function userPath(
   }
 }
 
+/**
+ * Rattrapage apres coupure (`catchup.ts`), un seul a la fois : une reconnexion pendant
+ * qu'il tourne en relance un a la fin.
+ */
+function catchUpRunner(o: {
+  web: WebClient;
+  user: { web: WebClient; botDm: string } | null;
+  identity: { botUserId: string; teamId: string };
+  robin: string;
+  seen: SeenStore;
+  bridge: SlackBridge;
+}): () => void {
+  let running = false;
+  let again = false;
+  let botDm: string | null = o.user?.botDm ?? null;
+  const warned = new Set<string>();
+  const run = async (): Promise<void> => {
+    if (!botDm) {
+      try {
+        botDm = (await o.web.conversations.open({ users: o.robin })).channel?.id ?? null;
+      } catch {
+        botDm = null;
+      }
+    }
+    // La recherche passe par le jeton de Robin : seulement si son chemin est actif, sinon
+    // `routeEvent` ne saurait pas distinguer ses DM avec d'autres du DM au bot.
+    const userWeb = o.user?.web ?? null;
+    const res = await runCatchUp({
+      botUserId: o.identity.botUserId,
+      teamId: o.identity.teamId,
+      robin: o.robin,
+      botDm,
+      search: userWeb
+        ? async (query, page) => {
+            const r = await userWeb.search.messages({ query, count: 100, page, sort: 'timestamp', sort_dir: 'asc' });
+            const m = r.messages as { matches?: SearchMatch[]; paging?: { pages?: number } } | undefined;
+            return { matches: m?.matches ?? [], pages: m?.paging?.pages ?? 1 };
+          }
+        : null,
+      history: async (channel, oldest) => {
+        const r = await o.web.conversations.history({ channel, oldest, limit: 200 });
+        return (r.messages ?? []) as HistoryMessage[];
+      },
+      seen: o.seen,
+      handle: (env: SlackEnvelope) => o.bridge.handleEnvelope(env, { late: true }),
+    });
+    for (const s of res.skipped) {
+      if (warned.has(s)) continue;
+      warned.add(s);
+      // `search:missing_scope` : ajouter `search:read` (jeton utilisateur) a l'app et la reinstaller.
+      logger.warn('slack: rattrapage partiel, source indisponible', { source: s });
+    }
+    logger.info('slack: rattrapage', { since: res.since, found: res.found, replayed: res.replayed });
+  };
+  const loop = async (): Promise<void> => {
+    if (running) {
+      again = true;
+      return;
+    }
+    running = true;
+    try {
+      do {
+        again = false;
+        await run().catch((e: unknown) => logger.warn('slack: rattrapage en echec', { err: (e as Error).message }));
+      } while (again);
+    } finally {
+      running = false;
+    }
+  };
+  return () => void loop();
+}
+
 export interface SlackHandle {
   bridge: SlackBridge | null;
   stop(): void;
@@ -169,13 +242,16 @@ export function startSlack(deps: Omit<BridgeDeps, 'api' | 'identity'>): SlackHan
     }
 
     const user = await userPath(tokens.user, web, deps.allowedUserId());
+    const seen = new SeenStore();
     const bridge = new SlackBridge({
       ...deps,
       api: webApi(web),
       userApi: user ? webApi(user.web) : null,
       identity: { ...identity, botDm: user?.botDm ?? null },
+      seen,
     });
     handle.bridge = bridge;
+    const catchUp = catchUpRunner({ web, user, identity, robin: deps.allowedUserId(), seen, bridge });
 
     const socket = new SocketModeClient({ appToken: tokens.app, logger: slackLogger(), autoReconnectEnabled: true });
     handle.socket = socket;
@@ -186,7 +262,11 @@ export function startSlack(deps: Omit<BridgeDeps, 'api' | 'identity'>): SlackHan
         logger.warn('slack: evenement en echec', { err: (e as Error).message });
       });
     });
-    socket.on('connected', () => logger.info('slack: socket mode connected', { team: identity.teamId }));
+    socket.on('connected', () => {
+      logger.info('slack: socket mode connected', { team: identity.teamId });
+      // Demarrage et chaque reconnexion : ce qui a ete dit pendant la coupure.
+      catchUp();
+    });
     socket.on('reconnecting', () => logger.info('slack: socket mode reconnecting'));
     socket.on('disconnected', () => logger.info('slack: socket mode disconnected'));
     try {

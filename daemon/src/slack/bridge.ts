@@ -50,6 +50,11 @@ export interface BridgeDeps {
   currentQuestion: (paneId: number) => Promise<string | null>;
   /** Fin bornee du JSONL de la session du pane, vide si inconnue. */
   transcript: (paneId: number) => RawLine[];
+  /**
+   * Messages deja traites, persistes (`SeenStore`) : un message rattrape apres une panne
+   * n'est jamais livre deux fois, meme si Slack le rejoue aussi. Absent = memoire seule.
+   */
+  seen?: { has(key: string): boolean; mark(key: string, ts: string): void } | null;
   now?: () => number;
 }
 
@@ -89,6 +94,13 @@ interface Job {
   seenTs?: string | null;
 }
 
+/** Ligne ajoutee a un message rattrape : l'heure d'envoi, pour que l'agent juge s'il tient encore. */
+export function lateNote(ts: string): string {
+  const at = new Date(Math.round(Number.parseFloat(ts) * 1000));
+  const hhmm = at.toLocaleString('fr-FR', { timeZone: 'Europe/Paris', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  return `(Sent on Slack ${hhmm} Paris time while the Kova bridge was down, delivered late.)`;
+}
+
 export class SlackBridge {
   private readonly active = new Map<number, Job>();
   private readonly queues = new Map<number, Job[]>();
@@ -104,7 +116,8 @@ export class SlackBridge {
 
   // --- Entree : un evenement Slack -------------------------------------------
 
-  async handleEnvelope(envelope: SlackEnvelope): Promise<void> {
+  /** `late` : message rattrape apres une panne (`catchup.ts`), l'agent est prevenu du retard. */
+  async handleEnvelope(envelope: SlackEnvelope, opts: { late?: boolean } = {}): Promise<void> {
     const ev = envelope.event;
     if (!ev) return;
     if (!this.dedupe.firstTime([envelope.event_id, ev.channel && ev.ts ? `${ev.channel}:${ev.ts}` : undefined])) {
@@ -146,6 +159,12 @@ export class SlackBridge {
       return;
     }
     if (!ev.channel || !ev.ts) return;
+    const key = `${ev.channel}:${ev.ts}`;
+    if (this.d.seen?.has(key)) {
+      logger.debug('slack: message deja traite avant', { channel: ev.channel, ts: ev.ts });
+      return;
+    }
+    this.d.seen?.mark(key, ev.ts);
 
     const origin: Origin = { channel: ev.channel, threadTs: ev.thread_ts ?? ev.ts, asUser: route === 'user' };
     const cmd = parseCommand(ev.text ?? '', this.d.identity.botUserId);
@@ -165,7 +184,8 @@ export class SlackBridge {
       return;
     }
 
-    const plain = slackToPlain(cmd.message, await this.resolveNames(cmd.message));
+    let plain = slackToPlain(cmd.message, await this.resolveNames(cmd.message));
+    if (opts.late) plain = `${plain}\n\n${lateNote(ev.ts)}`;
     const job: Job = {
       paneId: r.pane.id,
       name: r.name,
@@ -185,9 +205,9 @@ export class SlackBridge {
       action: 'slack.command',
       paneId: r.pane.id,
       result: 'ok',
-      detail: `session=${r.name} channel=${origin.channel} ts=${ev.ts} len=${plain.length}`,
+      detail: `session=${r.name} channel=${origin.channel} ts=${ev.ts} len=${plain.length}${opts.late ? ' late=1' : ''}`,
     });
-    logger.info('slack: commande acceptee', { paneId: r.pane.id, session: r.name, channel: origin.channel, len: plain.length });
+    logger.info('slack: commande acceptee', { paneId: r.pane.id, session: r.name, channel: origin.channel, len: plain.length, late: opts.late === true });
     await this.enqueue(job);
   }
 

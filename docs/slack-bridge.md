@@ -67,6 +67,23 @@ launchctl kickstart -k gui/$(id -u)/io.claap.kovalinkd
 ```
 The log then says `slack: DM path on`.
 
+## Catch-up after an outage
+
+Slack retries an event only three times (at once, +1 min, +5 min): a command sent while the
+daemon is down for more than about six minutes never arrives. At boot and at every socket
+reconnection, the bridge reads Robin's messages of the last 24 h back (never before the
+first boot of this version) and replays the ones it has not handled, oldest first. The pane
+gets a line with the original send time ("delivered late").
+
+- Sources: `search.messages` on Robin's user token (`<@kova> from:<@Robin>`, every channel
+  type and thread, the thread read from the permalink), and `conversations.history` of the
+  bot DM on the bot token.
+- No duplicate: every handled `channel:ts`, live or replayed, is kept 48 h in
+  `~/.kovalink/slack-seen.json`, so a late Slack retry after a catch-up is dropped too.
+- Needs the user scope `search:read`. Without it the log says
+  `slack: rattrapage partiel, source indisponible` with `search:missing_scope`, and only the
+  bot DM is caught up.
+
 ## Setup (once)
 
 1. Go to https://api.slack.com/apps, **Create New App**, **From a manifest**, pick the

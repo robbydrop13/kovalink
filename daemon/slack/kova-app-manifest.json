@@ -29,6 +29,7 @@
       "user": [
         "im:history",
         "mpim:history",
+        "search:read",
         "chat:write",
         "reactions:write"
       ]
