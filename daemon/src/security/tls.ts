@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { X509Certificate } from 'node:crypto';
 import { logger } from '../logger.js';
 import { tailscaleBin } from '../net/tailscale.js';
@@ -140,34 +141,31 @@ export function ensureCertificate(tsDns: string, force = false, opts: EnsureOpti
   return { key: readFileSync(keyPath), cert: readFileSync(certPath) };
 }
 
-/** Delai entre deux essais de certificat quand le daemon demarre sans. */
+/** Delai entre deux essais du certificat Tailscale quand le daemon a demarre sans. */
 export const CERT_RETRY_MS = 60_000;
 
-export interface WaitCertDeps {
-  ensure: () => TlsMaterial;
-  /** Appele a chaque echec, avec le numero d'essai (1, 2, ...). */
-  onFail: (err: string, attempt: number) => void;
-  sleep?: (ms: number) => Promise<void>;
-  intervalMs?: number;
-  /** Vrai quand l'attente doit cesser (arret demande) : la promesse rend alors `null`. */
-  stopped?: () => boolean;
-}
-
 /**
- * Attend un certificat sans quitter le processus. Sans certificat il n'y a pas d'ecoute
- * HTTPS, mais le reste du daemon (pont Slack, IPC Kova, notifications) n'en depend pas :
- * sortir en 3 laissait launchd relancer kovalinkd toutes les 10 s, et le pont Slack ne se
- * connectait jamais (05/12/2026, tailnet bascule, 155 sorties, un @kova perdu).
+ * Certificat auto-signe de la seule loopback (127.0.0.1, ::1, localhost), emis une fois
+ * par `openssl` et garde dans le dossier des certificats. Sert quand le certificat
+ * Tailscale manque ou porte le nom d'un autre tailnet : le daemon demarre quand meme,
+ * ecoute en local et garde le pont Slack (05/12/2026 : Mac sur le tailnet lempire.co,
+ * 155 sorties en 3, un @kova de Robin perdu). Ne sert jamais sur une adresse Tailscale.
  */
-export async function waitForCertificate(d: WaitCertDeps): Promise<TlsMaterial | null> {
-  const sleep = d.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-  for (let attempt = 1; ; attempt++) {
-    if (d.stopped?.()) return null;
-    try {
-      return d.ensure();
-    } catch (e) {
-      d.onFail(e instanceof CertificateError ? e.message : (e as Error).message, attempt);
-    }
-    await sleep(d.intervalMs ?? CERT_RETRY_MS);
+export function loopbackCertificate(opts: { openssl?: string } = {}): TlsMaterial {
+  mkdirSync(paths.certDir(), { recursive: true, mode: 0o700 });
+  const certPath = join(paths.certDir(), 'loopback.crt');
+  const keyPath = join(paths.certDir(), 'loopback.key');
+  if (!(existsSync(certPath) && existsSync(keyPath) && daysUntilExpiry(certPath) > 1)) {
+    execFileSync(
+      opts.openssl ?? '/usr/bin/openssl',
+      [
+        'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
+        '-keyout', keyPath, '-out', certPath, '-days', '3650', '-subj', '/CN=localhost',
+        '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:0:0:0:0:0:0:0:1',
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000 },
+    );
+    chmodSync(keyPath, 0o600);
   }
+  return { key: readFileSync(keyPath), cert: readFileSync(certPath) };
 }

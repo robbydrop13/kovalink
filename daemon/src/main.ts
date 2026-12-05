@@ -32,11 +32,12 @@ import { PushNotifier, sessionNameAllowed } from './push/policy.js';
 import { PushSender } from './push/sender.js';
 import { knownBackend, startPeerRefresh } from './net/tailscale.js';
 import { hasTailnetBind, TAILNET_OK, tailnetState, tailnetStep, tailscaleUp } from './net/tailnet.js';
-import { BIND_RESCAN_MS, currentBinds } from './security/bind.js';
+import { allowedBinds, BIND_RESCAN_MS, currentBinds } from './security/bind.js';
 import {
   CERT_CHECK_INTERVAL_MS,
+  CERT_RETRY_MS,
   CertificateError,
-  waitForCertificate,
+  loopbackCertificate,
   certExpiresAt,
   ensureCertificate,
   sameMaterial,
@@ -501,34 +502,36 @@ async function run(): Promise<void> {
 
   // --- Ecouteurs HTTPS ---------------------------------------------------
 
-  if (!config.tsDns) {
-    process.stderr.write(
-      'Aucun nom MagicDNS dans ~/.kovalink/config.json (`tsDns`). Le certificat ne peut pas etre emis.\n',
-    );
-    process.exit(2);
-  }
-  // Sans certificat, pas d'ecoute HTTPS, mais on ne sort plus : le pont Slack, l'IPC Kova
-  // et les notifications tournent deja et n'en dependent pas. On reessaie chaque minute
-  // et on journalise le premier echec puis un sur dix (`waitForCertificate`).
+  // Le daemon demarre sur n'importe quel tailnet. Certificat Tailscale absent, expire ou
+  // emis pour un autre tailnet : ecoute sur la loopback seule (certificat auto-signe), pont
+  // Slack, IPC Kova et notifications intacts, et le certificat Tailscale est reessaye chaque
+  // minute ; des qu'il vient, les ecouteurs Tailscale s'ouvrent (05/12/2026 : sortie en 3 a
+  // chaque demarrage sur le tailnet lempire.co, 155 relances, un @kova de Robin perdu).
   const certTsDns = config.tsDns;
-  const tlsOrNull = await waitForCertificate({
-    ensure: () => ensureCertificate(certTsDns),
-    onFail: (message, attempt) => {
-      if (attempt !== 1 && attempt % 10 !== 0) return;
-      logger.error('certificat TLS indisponible, pont Slack et IPC Kova maintenus, nouvel essai dans 1 min', {
-        err: message,
-        attempt,
-      });
-      if (attempt === 1) process.stderr.write(`${message}\n`);
-    },
-  });
-  if (!tlsOrNull) return;
-  let tls: TlsMaterial = tlsOrNull;
-  logger.info('certificat TLS disponible', { tsDns: certTsDns });
+  const tryTailnetCert = (): { tls: TlsMaterial } | { err: string } => {
+    if (!certTsDns) return { err: 'Aucun nom MagicDNS dans ~/.kovalink/config.json (`tsDns`).' };
+    try {
+      return { tls: ensureCertificate(certTsDns) };
+    } catch (e) {
+      return { err: e instanceof CertificateError ? e.message : (e as Error).message };
+    }
+  };
+  const first = tryTailnetCert();
+  let tailnetCert = 'tls' in first;
+  let tls: TlsMaterial;
+  if ('tls' in first) {
+    tls = first.tls;
+  } else {
+    logger.error('certificat TLS Tailscale indisponible : ecoute locale seule, pont Slack maintenu, nouvel essai chaque minute', {
+      err: first.err,
+    });
+    process.stderr.write(`${first.err}\n`);
+    tls = loopbackCertificate();
+  }
   const servers = new Map<string, FastifyInstance>();
 
   const reconcileBinds = async (): Promise<void> => {
-    const wanted = new Set(currentBinds());
+    const wanted = new Set(allowedBinds(currentBinds(), tailnetCert));
     for (const [addr, app] of servers) {
       if (wanted.has(addr)) continue;
       servers.delete(addr);
@@ -635,7 +638,7 @@ async function run(): Promise<void> {
   // redemarrage, tous les handshakes echouaient et rien ne le reemettait. Une fois par
   // jour, on rejoue `tailscale cert` a moins de `RENEW_BELOW_DAYS` de l'expiration et on
   // recharge le contexte TLS de chaque ecouteur SANS redemarrer ni couper les sockets.
-  const tsDns = config.tsDns;
+  const tsDns = config.tsDns ?? '';
   const renewCertificate = (): void => {
     let fresh: TlsMaterial;
     try {
@@ -662,8 +665,35 @@ async function run(): Promise<void> {
     updateRuntimeState({ certExpiresAt: expires });
     logger.info('certificat renouvele et recharge a chaud', { expiresAt: expires, listeners: servers.size });
   };
-  const certTimer = setInterval(renewCertificate, CERT_CHECK_INTERVAL_MS);
+  const certTimer = setInterval(() => {
+    if (tailnetCert) renewCertificate();
+  }, CERT_CHECK_INTERVAL_MS);
   certTimer.unref?.();
+  // Demarre en loopback seule : on retente le certificat Tailscale chaque minute, et on
+  // journalise le premier echec puis un sur soixante (une ligne par heure).
+  let certRetries = 0;
+  const certRetryTimer = setInterval(() => {
+    if (tailnetCert) return;
+    const got = tryTailnetCert();
+    if (!('tls' in got)) {
+      certRetries++;
+      if (certRetries % 60 === 0) logger.warn('certificat TLS Tailscale toujours indisponible, ecoute locale seule', { err: got.err });
+      return;
+    }
+    tls = got.tls;
+    tailnetCert = true;
+    for (const [addr, app] of servers) {
+      try {
+        (app.server as unknown as HttpsServer).setSecureContext({ key: tls.key, cert: tls.cert });
+      } catch (e) {
+        logger.warn('rechargement TLS en echec sur un ecouteur', { addr, err: (e as Error).message });
+      }
+    }
+    updateRuntimeState({ certExpiresAt: certExpiresAt() });
+    logger.info('certificat TLS Tailscale disponible, ouverture des ecouteurs Tailscale', { tsDns: certTsDns });
+    void reconcileBinds().then(watchTailnet);
+  }, CERT_RETRY_MS);
+  certRetryTimer.unref?.();
 
   // --- Reveil apres veille -----------------------------------------------
 
@@ -724,6 +754,7 @@ async function run(): Promise<void> {
     clearInterval(powerTimer);
     clearInterval(clockTimer);
     clearInterval(certTimer);
+    clearInterval(certRetryTimer);
     clearInterval(rawPurgeTimer);
     clearInterval(layoutTimer);
     clearInterval(askTimer);

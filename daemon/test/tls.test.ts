@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { X509Certificate, createPrivateKey } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
@@ -8,7 +9,8 @@ import { describe, it } from 'node:test';
 process.env['KOVALINK_HOME'] = mkdtempSync(join(tmpdir(), 'kovalink-tls-'));
 process.env['KOVALINK_QUIET'] = '1';
 
-const { coversName, ensureCertificate, waitForCertificate, CertificateError } = await import('../src/security/tls.js');
+const { coversName, ensureCertificate, loopbackCertificate, CertificateError } = await import('../src/security/tls.js');
+const { allowedBinds } = await import('../src/security/bind.js');
 const { paths } = await import('../src/paths.js');
 
 /** Auto-signe, CN et SAN `example-mac.tail0000.ts.net`, expire en 2126. */
@@ -69,35 +71,20 @@ describe('ensureCertificate: renouvellement en echec', () => {
   });
 });
 
-describe('waitForCertificate', () => {
-  it('reessaie sans quitter, signale chaque echec, rend le certificat des qu il vient', async () => {
-    let calls = 0;
-    const fails: number[] = [];
-    const slept: number[] = [];
-    const tls = await waitForCertificate({
-      ensure: () => {
-        calls++;
-        if (calls < 3) throw new CertificateError('tailscale cert a echoue');
-        return { key: Buffer.from('k'), cert: Buffer.from('c') };
-      },
-      onFail: (_err, attempt) => void fails.push(attempt),
-      sleep: async (ms) => void slept.push(ms),
-      intervalMs: 5,
-    });
-    assert.equal(tls?.cert.toString(), 'c');
-    assert.deepEqual(fails, [1, 2]);
-    assert.deepEqual(slept, [5, 5]);
+describe('demarrage sur un autre tailnet : loopback seule', () => {
+  it('emet un certificat auto-signe pour 127.0.0.1 et ::1, puis le reutilise', () => {
+    const a = loopbackCertificate();
+    const x = new X509Certificate(a.cert);
+    assert.equal(x.checkIP('127.0.0.1'), '127.0.0.1');
+    assert.equal(x.checkHost('localhost'), 'localhost');
+    assert.equal(x.checkHost('macbook-pro-de-robin.tail3fec.ts.net'), undefined);
+    assert.ok(x.checkPrivateKey(createPrivateKey(a.key)));
+    assert.ok(loopbackCertificate().cert.equals(a.cert), 'pas de reemission a chaque demarrage');
   });
 
-  it('rend null quand l arret est demande', async () => {
-    const tls = await waitForCertificate({
-      ensure: () => {
-        throw new Error('non');
-      },
-      onFail: () => undefined,
-      sleep: async () => undefined,
-      stopped: () => true,
-    });
-    assert.equal(tls, null);
+  it('sans certificat Tailscale, aucune adresse Tailscale n est ecoutee', () => {
+    const binds = ['127.0.0.1', '::1', '100.110.189.61', 'fd7a:115c:a1e0::ad39:bd3e'];
+    assert.deepEqual(allowedBinds(binds, false), ['127.0.0.1', '::1']);
+    assert.deepEqual(allowedBinds(binds, true), binds);
   });
 });

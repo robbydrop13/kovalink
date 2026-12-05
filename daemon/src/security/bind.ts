@@ -41,3 +41,16 @@ export function currentBinds(): string[] {
 
 /** L'adresse Tailscale n'existe qu'une fois Tailscale demarre : on re-scanne. */
 export const BIND_RESCAN_MS = 30_000;
+
+/** Loopback seule : 127.0.0.1 et ::1. */
+export function isLoopback(addr: string): boolean {
+  return addr === '127.0.0.1' || addr === '::1';
+}
+
+/**
+ * Adresses ou ecouter. Sans certificat Tailscale valable (absent, ou emis pour un autre
+ * tailnet), la loopback seule : le daemon vit, l'ecoute Tailscale attend le certificat.
+ */
+export function allowedBinds(binds: readonly string[], tailnetCert: boolean): string[] {
+  return tailnetCert ? [...binds] : binds.filter(isLoopback);
+}
