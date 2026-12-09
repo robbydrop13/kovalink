@@ -753,3 +753,16 @@ describe('sleeper: CLI', () => {
     assert.equal(await wakeSleeping('x', async () => ({ code: 1, stdout: '', stderr: '' })), false);
   });
 });
+
+describe('slack: arret du daemon', () => {
+  it('un suivi en cours a l arret ne poste rien quand la liste des panes est videe', async () => {
+    const h = harness();
+    await h.mention('claap-agent go');
+    const before = h.calls.length;
+    h.bridge.stop();
+    h.bridge.onPaneClosed(1);
+    await h.settle();
+    assert.equal(h.calls.length, before);
+    assert.deepEqual(h.bridge.pending(1), { active: false, queued: 0 });
+  });
+});

@@ -119,6 +119,7 @@ export class SlackBridge {
   private readonly now: () => number;
   /** Reveils en cours, par nom : deux messages pour la meme session endormie partagent le meme. */
   private readonly waking = new Map<string, Promise<boolean>>();
+  private stopped = false;
 
   constructor(private readonly d: BridgeDeps) {
     this.now = d.now ?? Date.now;
@@ -451,6 +452,7 @@ export class SlackBridge {
   }
 
   onPaneClosed(paneId: number): void {
+    if (this.stopped) return;
     const job = this.active.get(paneId);
     const queued = this.queues.get(paneId) ?? [];
     this.queues.delete(paneId);
@@ -521,11 +523,19 @@ export class SlackBridge {
     return { active: this.active.has(paneId), queued: this.queues.get(paneId)?.length ?? 0 };
   }
 
+  /**
+   * Arret du daemon. Les suivis en cours sont abandonnes SANS rien poster : l'arret vide
+   * ensuite la liste des panes, et chaque pane « ferme » postait « was closed in Kova » et
+   * un x sur un message pourtant livre (redemarrage du 09/12 20:55, admin-manager).
+   */
   stop(): void {
+    this.stopped = true;
     for (const job of this.active.values()) {
       if (job.timer) clearTimeout(job.timer);
       if (job.capTimer) clearTimeout(job.capTimer);
       if (job.poll) clearInterval(job.poll);
     }
+    this.active.clear();
+    this.queues.clear();
   }
 }
