@@ -204,22 +204,66 @@ export function stateLabel(pane: Pane): string {
 }
 
 /** Reponse a `@kova list` : les sessions nommees et leur etat. */
-export function formatSessionList(panes: readonly Pane[]): string {
-  const pool = candidates(panes).sort((a, b) =>
-    (displayNameOf(a) as string).localeCompare(displayNameOf(b) as string),
-  );
+export function formatSessionList(panes: readonly Pane[], asleep: readonly string[] = []): string {
+  const live = candidates(panes).map((p) => ({ name: displayNameOf(p) as string, state: stateLabel(p) }));
+  const liveNames = new Set(live.map((x) => x.name.toLowerCase()));
+  const sleeping = asleep.filter((n) => !liveNames.has(n.toLowerCase())).map((name) => ({ name, state: 'asleep' }));
+  const pool = [...live, ...sleeping].sort((a, b) => a.name.localeCompare(b.name));
   if (pool.length === 0) return 'No named session in Kova right now.';
-  const lines = pool.map((p) => `• \`${displayNameOf(p)}\`: ${stateLabel(p)}`);
+  const lines = pool.map((p) => `• \`${p.name}\`: ${p.state}`);
   return `*Sessions in Kova*\n${lines.join('\n')}\n\nUsage: \`@kova <session> <message>\``;
 }
 
-export function formatUnresolved(query: string, r: Extract<Resolution, { ok: false }>): string {
+export function formatUnresolved(
+  query: string,
+  r: Extract<Resolution, { ok: false }>,
+  asleep: readonly string[] = [],
+): string {
   const head =
     r.reason === 'ambiguous'
       ? `Several sessions match \`${query}\`. Use the full name.`
       : `No session named \`${query}\`.`;
-  const list = r.names.length > 0 ? r.names.map((n) => `\`${n}\``).join(', ') : '(none)';
+  const live = new Set(r.names.map((n) => n.toLowerCase()));
+  const all = [
+    ...r.names.map((n) => ({ n, label: `\`${n}\`` })),
+    ...asleep.filter((n) => !live.has(n.toLowerCase())).map((n) => ({ n, label: `\`${n}\` (asleep)` })),
+  ].sort((a, b) => a.n.localeCompare(b.n));
+  const list = all.length > 0 ? all.map((x) => x.label).join(', ') : '(none)';
   return `${head}\nAvailable: ${list}`;
+}
+
+// --- Sessions endormies (sleeper) -------------------------------------------
+
+/**
+ * Le message vise une session endormie par `sleeper` (registre `claude-config/state/sleep.json`) :
+ * son `claude` est arrete, son pane n'a plus d'agent et `resolveSession` ne la voit pas. Le pont
+ * la reveille puis livre (Robin, 09/12 : « je veux bien les endormir, mais il faut que je puisse
+ * quand meme les appeler depuis Slack »).
+ *
+ * Ordre : nom exact d'une session vivante, puis nom exact d'une endormie, puis prefixe unique
+ * parmi les vivantes, puis prefixe unique parmi les endormies. Un prefixe vivant ne doit pas
+ * l'emporter sur le nom exact d'une session qui dort (`admin` vivant, `admin-manager` endormi).
+ */
+export type Target =
+  | Resolution
+  | { ok: false; reason: 'asleep'; name: string; names: string[] };
+
+export function resolveTarget(query: string, panes: readonly Pane[], asleep: readonly string[]): Target {
+  const q = query.trim().toLowerCase();
+  const r = resolveSession(query, panes);
+  if (q === '') return r;
+  const exactLive =
+    r.ok &&
+    [sessionNameOf(r.pane), r.pane.title].some((k) => !!k && k.trim().toLowerCase() === q);
+  if (exactLive) return r;
+  if (!r.ok && r.reason === 'ambiguous') return r;
+  const exactAsleep = asleep.find((n) => n.toLowerCase() === q);
+  if (exactAsleep) return { ok: false, reason: 'asleep', name: exactAsleep, names: availableNames(panes) };
+  if (r.ok) return r;
+  const prefix = asleep.filter((n) => n.toLowerCase().startsWith(q));
+  if (prefix.length === 1) return { ok: false, reason: 'asleep', name: prefix[0] as string, names: r.names };
+  if (prefix.length > 1) return { ok: false, reason: 'ambiguous', names: r.names };
+  return r;
 }
 
 // --- Slack -> texte du pane ------------------------------------------------

@@ -10,6 +10,7 @@ process.env['KOVALINK_CLAUDE_PROJECTS'] = mkdtempSync(join(tmpdir(), 'kovalink-s
 process.env['KOVALINK_QUIET'] = '1';
 
 const {
+  resolveTarget,
   authorizeEvent,
   parseCommand,
   resolveSession,
@@ -295,7 +296,15 @@ interface Call {
   args: string[];
 }
 
-function harness(o: { panes?: Pane[]; send?: (paneId: number, text: string) => Promise<ActionResponse>; userPath?: boolean } = {}) {
+function harness(
+  o: {
+    panes?: Pane[];
+    send?: (paneId: number, text: string) => Promise<ActionResponse>;
+    userPath?: boolean;
+    sleeping?: string[];
+    wake?: (name: string, store: Map<number, Pane>) => Promise<boolean>;
+  } = {},
+) {
   const calls: Call[] = [];
   const sent: { paneId: number; text: string }[] = [];
   const store = new Map<number, Pane>((o.panes ?? [pane(1, { claude_session_name: 'claap-agent' })]).map((p) => [p.id, p]));
@@ -329,6 +338,8 @@ function harness(o: { panes?: Pane[]; send?: (paneId: number, text: string) => P
     },
     currentQuestion: async () => 'Do you want to proceed?',
     transcript: () => jsonl.lines as never,
+    ...(o.sleeping ? { sleeping: async () => o.sleeping as string[] } : {}),
+    ...(o.wake ? { wake: (name: string) => (o.wake as NonNullable<typeof o.wake>)(name, store) } : {}),
     now: () => clock,
   });
   const mention = (text: string, extra: Record<string, unknown> = {}) =>
@@ -638,5 +649,107 @@ describe('slack: @kova dans les DM de Robin (jeton utilisateur)', () => {
     await dm(h, 'Top, jeudi 11h ?');
     assert.equal(h.calls.length, 0);
     assert.equal(h.sent.length, 0);
+  });
+});
+
+describe('slack: sessions endormies (sleeper)', () => {
+  const live = [pane(1, { claude_session_name: 'admin' }), pane(2, { claude_session_name: 'claap-agent' })];
+
+  it('resolveTarget : nom exact endormi avant un prefixe vivant, vivant exact d abord, inconnu reste inconnu', () => {
+    const r = resolveTarget('admin-manager', live, ['admin-manager']);
+    assert.deepEqual([r.ok, !r.ok && r.reason, !r.ok && r.reason === 'asleep' && r.name], [false, 'asleep', 'admin-manager']);
+    const l = resolveTarget('admin', live, ['admin-manager']);
+    assert.equal(l.ok && l.pane.id, 1);
+    const p = resolveTarget('admin-ma', live, ['admin-manager']);
+    assert.equal(!p.ok && p.reason, 'asleep');
+    const amb = resolveTarget('hiring', live, ['hiring-02', 'hiring-25']);
+    assert.equal(!amb.ok && amb.reason, 'ambiguous');
+    const none = resolveTarget('nope', live, ['admin-manager']);
+    assert.equal(!none.ok && none.reason, 'none');
+  });
+
+  it('formatUnresolved et la liste montrent les sessions endormies, marquees', () => {
+    const r = resolveSession('nope', live);
+    const msg = formatUnresolved('nope', r as Extract<typeof r, { ok: false }>, ['admin-manager']);
+    assert.equal(msg, 'No session named `nope`.\nAvailable: `admin`, `admin-manager` (asleep), `claap-agent`');
+    assert.match(formatSessionList(live, ['admin-manager']), /• `admin-manager`: asleep/);
+  });
+
+  it('reveille la session endormie puis lui livre le message, et le dit dans le fil', async () => {
+    const woken: string[] = [];
+    const h = harness({
+      panes: live,
+      sleeping: ['admin-manager'],
+      wake: async (name, store) => {
+        woken.push(name);
+        store.set(9, pane(9, { claude_session_name: name }));
+        return true;
+      },
+    });
+    await h.mention('admin-manager [test] ping du pont Slack, ne rien faire');
+    assert.deepEqual(woken, ['admin-manager']);
+    assert.equal(h.sent.length, 1);
+    assert.equal(h.sent[0]?.paneId, 9);
+    assert.match(h.sent[0]?.text ?? '', /^\[test\] ping du pont Slack, ne rien faire\n\n\[Slack, from Robin/);
+    assert.match(String(h.calls[0]?.args[2]), /`admin-manager` was asleep, waking it up/);
+    assert.deepEqual(h.calls.at(-1), { op: 'react', args: ['C1', '100.1', REACT.delivered] });
+  });
+
+  it('deux messages pour la meme session endormie : un seul reveil, deux livraisons en file', async () => {
+    let wakes = 0;
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => (release = r));
+    const h = harness({
+      panes: live,
+      sleeping: ['admin-manager'],
+      wake: async (name, store) => {
+        wakes += 1;
+        await gate;
+        store.set(9, pane(9, { claude_session_name: name }));
+        return true;
+      },
+    });
+    const a = h.mention('admin-manager un', { ts: '100.1' });
+    const b = h.mention('admin-manager deux', { ts: '100.2' });
+    await h.settle();
+    release();
+    await Promise.all([a, b]);
+    assert.equal(wakes, 1);
+    assert.equal(h.sent.length, 1);
+    assert.deepEqual(h.bridge.pending(9), { active: true, queued: 1 });
+  });
+
+  it('reveil en echec : pas de livraison, Robin est prevenu', async () => {
+    const h = harness({ panes: live, sleeping: ['admin-manager'], wake: async () => false });
+    await h.mention('admin-manager go');
+    assert.equal(h.sent.length, 0);
+    assert.match(String(h.calls.at(-1)?.args[2]), /Could not wake `admin-manager`/);
+  });
+
+  it('sans sleeper (deps absentes) : reponse d avant pour un nom inconnu', async () => {
+    const h = harness({ panes: live });
+    await h.mention('admin-manager go');
+    assert.equal(h.sent.length, 0);
+    assert.match(String(h.calls.at(-1)?.args[2]), /^No session named `admin-manager`\.\nAvailable: `admin`, `claap-agent`$/);
+  });
+});
+
+describe('sleeper: CLI', () => {
+  it('parseSleeping garde les seules entrees asleep, triees ; un JSON illisible vaut aucune', async () => {
+    const { parseSleeping, wakeSleeping, listSleeping } = await import('../src/sleeper.js');
+    assert.deepEqual(
+      parseSleeping(JSON.stringify({ b: { status: 'asleep' }, a: { status: 'asleep' }, c: { status: 'gone' } })),
+      ['a', 'b'],
+    );
+    assert.deepEqual(parseSleeping('pas du json'), []);
+    const argv: string[][] = [];
+    const exec = async (a: string[]) => {
+      argv.push(a);
+      return { code: 0, stdout: a[0] === 'list' ? '{"x":{"status":"asleep"}}' : 'sleeper: x : awake', stderr: '' };
+    };
+    assert.deepEqual(await listSleeping(exec), ['x']);
+    assert.equal(await wakeSleeping('x', exec), true);
+    assert.deepEqual(argv[1], ['wake', 'x', '--why', 'slack', '--wait', '120']);
+    assert.equal(await wakeSleeping('x', async () => ({ code: 1, stdout: '', stderr: '' })), false);
   });
 });

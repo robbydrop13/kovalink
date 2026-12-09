@@ -56,6 +56,7 @@ import { Hub } from './server/hub.js';
 import { createHttpServer } from './server/index.js';
 import { AuthFailures, RateLimiter } from './server/rate.js';
 import { NonceStore, type Services } from './server/services.js';
+import { listSleeping, wakeSleeping } from './sleeper.js';
 
 const DAEMON_VERSION = '0.1.0';
 
@@ -478,6 +479,8 @@ async function run(): Promise<void> {
       pane: (paneId) => panes.get(paneId),
       refresh: () => refreshLayout('slack'),
       send: (paneId, text) => keygate.emitText(paneId, text, 'slack'),
+      sleeping: () => listSleeping(),
+      wake: (name) => wakeSleeping(name),
       currentQuestion: async (paneId) => {
         const p = await prompts.current(paneId, panes.get(paneId)?.awaiting_since ?? null);
         return p.state === 'parsed' ? p.question : null;

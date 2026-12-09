@@ -17,6 +17,7 @@ import {
   paneMessage,
   parseCommand,
   resolveSession,
+  resolveTarget,
   routeEvent,
   slackToPlain,
   type Origin,
@@ -55,6 +56,13 @@ export interface BridgeDeps {
    * n'est jamais livre deux fois, meme si Slack le rejoue aussi. Absent = memoire seule.
    */
   seen?: { has(key: string): boolean; mark(key: string, ts: string): void } | null;
+  /** Noms des sessions endormies par `sleeper` (`sleeper list --json`). Absent : aucune. */
+  sleeping?: () => Promise<string[]>;
+  /**
+   * Reveille une session endormie et attend qu'elle soit vivante (`sleeper wake <nom> --why slack`).
+   * Rend vrai si elle l'est. Absent : une session endormie n'est pas joignable.
+   */
+  wake?: (name: string) => Promise<boolean>;
   now?: () => number;
 }
 
@@ -109,6 +117,8 @@ export class SlackBridge {
   /** `lastTs` du dernier tour qui a clos un message, par pane : le sondage et le front descendant le voient tous deux. */
   private readonly lastClosed = new Map<number, string>();
   private readonly now: () => number;
+  /** Reveils en cours, par nom : deux messages pour la meme session endormie partagent le meme. */
+  private readonly waking = new Map<string, Promise<boolean>>();
 
   constructor(private readonly d: BridgeDeps) {
     this.now = d.now ?? Date.now;
@@ -171,16 +181,36 @@ export class SlackBridge {
     await this.d.refresh().catch(() => undefined);
 
     if (cmd.kind === 'list') {
-      await this.notice(origin, formatSessionList(this.d.panes()));
+      await this.notice(origin, formatSessionList(this.d.panes(), await this.asleep()));
       return;
     }
     if (cmd.message === '') {
       await this.notice(origin, `Nothing to send to \`${cmd.session}\`. Usage: \`@kova <session> <message>\` or \`@kova list\``);
       return;
     }
-    const r = resolveSession(cmd.session, this.d.panes());
+    const asleep = await this.asleep();
+    let r = resolveTarget(cmd.session, this.d.panes(), asleep);
+    if (!r.ok && r.reason === 'asleep') {
+      const name = r.name;
+      await this.notice(origin, `\`${name}\` was asleep, waking it up. Your message follows once it is back.`);
+      logger.info('slack: session endormie, reveil', { session: name, channel: origin.channel });
+      const woke = await this.wakeShared(name);
+      await this.d.refresh().catch(() => undefined);
+      const again = resolveSession(name, this.d.panes());
+      audit({
+        deviceId: 'slack',
+        action: 'slack.wake',
+        result: woke && again.ok ? 'ok' : 'error',
+        detail: `session=${name} channel=${origin.channel} ts=${ev.ts}`,
+      });
+      if (!woke || !again.ok) {
+        await this.notice(origin, `Could not wake \`${name}\`. Open it in Kova, then send the message again.`);
+        return;
+      }
+      r = again;
+    }
     if (!r.ok) {
-      await this.notice(origin, formatUnresolved(cmd.session, r));
+      await this.notice(origin, formatUnresolved(cmd.session, r, asleep));
       return;
     }
 
@@ -209,6 +239,25 @@ export class SlackBridge {
     });
     logger.info('slack: commande acceptee', { paneId: r.pane.id, session: r.name, channel: origin.channel, len: plain.length, late: opts.late === true });
     await this.enqueue(job);
+  }
+
+  /** Sessions endormies ; une lecture en echec vaut aucune (le pont repond comme avant). */
+  private async asleep(): Promise<string[]> {
+    if (!this.d.sleeping) return [];
+    return this.d.sleeping().catch(() => []);
+  }
+
+  private wakeShared(name: string): Promise<boolean> {
+    const wake = this.d.wake;
+    if (!wake) return Promise.resolve(false);
+    let p = this.waking.get(name);
+    if (!p) {
+      p = wake(name)
+        .catch(() => false)
+        .finally(() => this.waking.delete(name));
+      this.waking.set(name, p);
+    }
+    return p;
   }
 
   private async resolveNames(text: string): Promise<Map<string, string>> {
