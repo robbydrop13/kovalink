@@ -5,6 +5,7 @@ Drive any Claude Code session running in Kova from Slack:
 ```
 @kova claap-agent regarde mes mails
 @kova perso-agent relance le build
+@kova regarde mes mails        -> claap-agent (no session named)
 @kova list
 ```
 
@@ -20,7 +21,12 @@ In a DM to the bot, the `@kova` prefix is optional (`claap-agent regarde mes mai
   to the audit file (`slack.ignored`: user id, channel, reason, never the content).
 - Session name: first word after the mention. Matched against the pane session name
   (`/rename`), then the Kova pane title, case-insensitive; a unique prefix also works.
-  Unknown or ambiguous name: the bot replies with the available names.
+  Ambiguous name: the bot replies with the available names.
+- No session named: when the first word is not a session (exact name, live or asleep;
+  prefix of 3 letters or more), the whole text goes to `claap-agent` (Robin, 20/12/2026).
+  A first word within 2 typos of a known name (`perso-agnet`) is still an unknown name:
+  the bot replies with the available names instead of sending it to `claap-agent`.
+  `@kova` alone or `@kova list` still lists the sessions.
 - Delivery: the message goes through `KeyGate.emitText`, the same path as the iPhone
   app, followed by a context line telling the agent the channel and thread, and that it
   can read the thread with `slk thread <channel> <ts>`.

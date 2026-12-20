@@ -16,6 +16,8 @@ import {
   originMarker,
   paneMessage,
   parseCommand,
+  namesSession,
+  DEFAULT_SESSION,
   resolveSession,
   resolveTarget,
   routeEvent,
@@ -178,19 +180,23 @@ export class SlackBridge {
     this.d.seen?.mark(key, ev.ts);
 
     const origin: Origin = { channel: ev.channel, threadTs: ev.thread_ts ?? ev.ts, asUser: route === 'user' };
-    const cmd = parseCommand(ev.text ?? '', this.d.identity.botUserId);
     await this.d.refresh().catch(() => undefined);
+    const asleep = await this.asleep();
+    const panes = this.d.panes();
+    const cmd = parseCommand(ev.text ?? '', this.d.identity.botUserId, {
+      isSession: (w) => namesSession(w, panes, asleep),
+      fallback: DEFAULT_SESSION,
+    });
 
     if (cmd.kind === 'list') {
-      await this.notice(origin, formatSessionList(this.d.panes(), await this.asleep()));
+      await this.notice(origin, formatSessionList(panes, asleep));
       return;
     }
     if (cmd.message === '') {
-      await this.notice(origin, `Nothing to send to \`${cmd.session}\`. Usage: \`@kova <session> <message>\` or \`@kova list\``);
+      await this.notice(origin, `Nothing to send to \`${cmd.session}\`. Usage: \`@kova [session] <message>\` (no session: claap-agent) or \`@kova list\``);
       return;
     }
-    const asleep = await this.asleep();
-    let r = resolveTarget(cmd.session, this.d.panes(), asleep);
+    let r = resolveTarget(cmd.session, panes, asleep);
     if (!r.ok && r.reason === 'asleep') {
       const name = r.name;
       await this.notice(origin, `\`${name}\` was asleep, waking it up. Your message follows once it is back.`);

@@ -116,7 +116,54 @@ export type Command =
  * `@kova` seul ou `@kova list` = liste des sessions. Une session sans message est
  * refusee (`message: ''`), l'appelant repond avec l'usage.
  */
-export function parseCommand(text: string, botUserId: string | null): Command {
+/** Session visee par `@kova <message>` quand le premier mot ne nomme aucune session. */
+export const DEFAULT_SESSION = 'claap-agent';
+
+/**
+ * Le premier mot nomme-t-il une session ? Nom exact (session ou titre, vivante ou endormie)
+ * toujours ; prefixe (unique ou ambigu) seulement a partir de 3 lettres, pour qu'un mot court
+ * du message (« a », « le ») ne soit pas pris pour `admin-manager` ou `lemlist-*`.
+ */
+export function namesSession(word: string, panes: readonly Pane[], asleep: readonly string[]): boolean {
+  const q = word.trim().toLowerCase();
+  if (q === '') return false;
+  const exact = [...panes.flatMap((p) => [sessionNameOf(p), p.title]), ...asleep].some(
+    (k) => !!k && k.trim().toLowerCase() === q,
+  );
+  if (exact) return true;
+  if (q.length < 3) return false;
+  const r = resolveTarget(word, panes, asleep);
+  if (r.ok || r.reason !== 'none') return true;
+  // Faute de frappe sur un nom (`perso-agnet`) : reste un nom inconnu, la reponse liste les
+  // sessions, plutot que de partir chez claap-agent.
+  if (q.length < 5) return false;
+  const names = [...panes.flatMap((p) => [sessionNameOf(p), p.title]), ...asleep];
+  return names.some((k) => !!k && k.length >= 5 && editDistance(q, k.trim().toLowerCase()) <= 2);
+}
+
+function editDistance(a: string, b: string): number {
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min((prev[j] as number) + 1, (cur[j - 1] as number) + 1, (prev[j - 1] as number) + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    prev = cur;
+  }
+  return prev[b.length] as number;
+}
+
+/**
+ * Regle de routage (Robin, 20/12 : `@kova` sans nom de session va a claap-agent). Sans `route`,
+ * le premier mot est toujours la session (comportement d'origine). Avec `route`, un premier mot
+ * qui ne nomme aucune session fait partie du message, envoye a `route.fallback`.
+ */
+export interface DefaultRoute {
+  isSession: (word: string) => boolean;
+  fallback: string;
+}
+
+export function parseCommand(text: string, botUserId: string | null, route?: DefaultRoute): Command {
   let before = '';
   let s = text;
   if (botUserId) {
@@ -132,8 +179,10 @@ export function parseCommand(text: string, botUserId: string | null): Command {
   const session = m?.[1] ?? '';
   let message = (m?.[2] ?? '').trim();
   if (session.toLowerCase() === 'list' && message === '') return { kind: 'list' };
+  const fallback = route !== undefined && !route.isSession(session);
+  if (fallback) message = s;
   if (message !== '' && before !== '') message = `${message}\n\n(Earlier in the same Slack message: ${before})`;
-  return { kind: 'send', session, message };
+  return { kind: 'send', session: fallback ? route.fallback : session, message };
 }
 
 // --- Resolution de session ------------------------------------------------
@@ -211,7 +260,7 @@ export function formatSessionList(panes: readonly Pane[], asleep: readonly strin
   const pool = [...live, ...sleeping].sort((a, b) => a.name.localeCompare(b.name));
   if (pool.length === 0) return 'No named session in Kova right now.';
   const lines = pool.map((p) => `• \`${p.name}\`: ${p.state}`);
-  return `*Sessions in Kova*\n${lines.join('\n')}\n\nUsage: \`@kova <session> <message>\``;
+  return `*Sessions in Kova*\n${lines.join('\n')}\n\nUsage: \`@kova [session] <message>\` (no session: claap-agent)`;
 }
 
 export function formatUnresolved(

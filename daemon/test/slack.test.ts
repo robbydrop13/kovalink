@@ -13,6 +13,8 @@ const {
   resolveTarget,
   authorizeEvent,
   parseCommand,
+  namesSession,
+  DEFAULT_SESSION,
   resolveSession,
   availableNames,
   formatSessionList,
@@ -128,6 +130,84 @@ describe('slack: parseCommand', () => {
   });
   it('mention avec libelle', () => {
     assert.equal((parseCommand(`<@${BOT}|kova> a b`, BOT) as { session: string }).session, 'a');
+  });
+});
+
+describe('slack: @kova sans nom de session -> claap-agent', () => {
+  const panes = [
+    pane(1, { claude_session_name: 'claap-agent' }),
+    pane(2, { claude_session_name: 'perso-agent' }),
+    pane(3, { claude_session_name: 'admin-manager' }),
+  ];
+  const route = (asleep: string[] = []) => ({ isSession: (w: string) => namesSession(w, panes, asleep), fallback: DEFAULT_SESSION });
+
+  it('premier mot qui ne nomme aucune session : tout le texte part a claap-agent', () => {
+    assert.deepEqual(parseCommand(`<@${BOT}> regarde mes mails`, BOT, route()), {
+      kind: 'send',
+      session: 'claap-agent',
+      message: 'regarde mes mails',
+    });
+    assert.deepEqual(parseCommand(`<@${BOT}> fais`, BOT, route()), { kind: 'send', session: 'claap-agent', message: 'fais' });
+    // Mot court qui serait un prefixe (`a` -> admin-manager) : reste du message.
+    assert.equal((parseCommand(`<@${BOT}> a quick one`, BOT, route()) as { session: string }).session, 'claap-agent');
+    // `list` suivi d'un texte n'est pas la commande list.
+    assert.deepEqual(parseCommand(`<@${BOT}> list les PR ouvertes`, BOT, route()), {
+      kind: 'send',
+      session: 'claap-agent',
+      message: 'list les PR ouvertes',
+    });
+  });
+
+  it('nom explicite : inchange (exact, casse, prefixe, endormie, faute de frappe)', () => {
+    assert.equal((parseCommand(`<@${BOT}> perso-agent go`, BOT, route()) as { session: string }).session, 'perso-agent');
+    assert.equal((parseCommand(`<@${BOT}> Claap-Agent go`, BOT, route()) as { session: string }).session, 'Claap-Agent');
+    assert.equal((parseCommand(`<@${BOT}> perso go`, BOT, route()) as { session: string }).session, 'perso');
+    assert.equal((parseCommand(`<@${BOT}> hiring-02 go`, BOT, route(['hiring-02'])) as { session: string }).session, 'hiring-02');
+    assert.equal((parseCommand(`<@${BOT}> perso-agnet go`, BOT, route()) as { session: string }).session, 'perso-agnet');
+    assert.deepEqual(parseCommand(`<@${BOT}> perso-agent`, BOT, route()), { kind: 'send', session: 'perso-agent', message: '' });
+    assert.deepEqual(parseCommand(`<@${BOT}>`, BOT, route()), { kind: 'list' });
+    assert.deepEqual(parseCommand(`<@${BOT}> list`, BOT, route()), { kind: 'list' });
+  });
+
+  it('texte avant la mention : suit comme contexte, aussi par defaut', () => {
+    assert.deepEqual(parseCommand(`haha\n<@${BOT}> peux-tu regarder ?`, BOT, route()), {
+      kind: 'send',
+      session: 'claap-agent',
+      message: 'peux-tu regarder ?\n\n(Earlier in the same Slack message: haha)',
+    });
+  });
+
+  it('pont : rejoue « @kova do X » sans nom de session, livre a claap-agent', async () => {
+    const h = harness({ panes });
+    await h.mention('can you create a ticket for this?', { thread_ts: '99.0' });
+    assert.equal(h.sent.length, 1);
+    assert.equal(h.sent[0]?.paneId, 1);
+    assert.match(h.sent[0]?.text ?? '', /^can you create a ticket for this\?\n\n\[Slack, from Robin, channel C1, thread 99\.0\./);
+    assert.deepEqual(h.calls, [{ op: 'react', args: ['C1', '100.1', REACT.delivered] }]);
+  });
+
+  it('pont : claap-agent endormie est reveillee pour un @kova sans nom', async () => {
+    const woken: string[] = [];
+    const h = harness({
+      panes: [pane(2, { claude_session_name: 'perso-agent' })],
+      sleeping: ['claap-agent'],
+      wake: async (name, store) => {
+        woken.push(name);
+        store.set(1, pane(1, { claude_session_name: name }));
+        return true;
+      },
+    });
+    await h.mention('regarde mes mails');
+    assert.deepEqual(woken, ['claap-agent']);
+    assert.equal(h.sent[0]?.paneId, 1);
+    assert.match(h.sent[0]?.text ?? '', /^regarde mes mails\n\n\[Slack/);
+  });
+
+  it('pont : nom explicite toujours respecte', async () => {
+    const h = harness({ panes });
+    await h.mention('perso-agent relance le build');
+    assert.equal(h.sent[0]?.paneId, 2);
+    assert.match(h.sent[0]?.text ?? '', /^relance le build\n/);
   });
 });
 
@@ -574,10 +654,10 @@ describe('slack: pont', () => {
     assert.doesNotMatch(audit, /SECRET-PAYLOAD/);
   });
 
-  it('session inconnue et list', async () => {
-    const h = harness();
-    await h.mention('nope salut');
-    assert.match(h.calls[0]?.args[2] ?? '', /No session named `nope`.*\nAvailable: `claap-agent`/s);
+  it('session inconnue (faute de frappe) et list', async () => {
+    const h = harness({ panes: [pane(1, { claude_session_name: 'claap-agent' }), pane(2, { claude_session_name: 'perso-agent' })] });
+    await h.mention('perso-agnet salut');
+    assert.match(h.calls[0]?.args[2] ?? '', /No session named `perso-agnet`.*\nAvailable: `claap-agent`, `perso-agent`/s);
     await h.bridge.handleEnvelope({ team_id: TEAM, event_id: 'EvL', event: { type: 'message', channel_type: 'im', user: ROBIN, channel: 'D1', ts: '3.3', text: 'list' } });
     assert.match(h.calls[1]?.args[2] ?? '', /`claap-agent`: idle/);
     assert.equal(h.sent.length, 0);
@@ -637,7 +717,7 @@ describe('slack: @kova dans les DM de Robin (jeton utilisateur)', () => {
 
   it('erreur (session inconnue) : dans le DM au bot, jamais sous les yeux de l\'autre', async () => {
     const h = harness({ userPath: true });
-    await dm(h, `<@${BOT}> inconnue fais un truc`);
+    await dm(h, `<@${BOT}> claap-agnet fais un truc`);
     assert.equal(h.calls.length, 1);
     assert.equal(h.calls[0]?.op, 'post');
     assert.equal(h.calls[0]?.args[0], 'DBOT');
@@ -726,11 +806,12 @@ describe('slack: sessions endormies (sleeper)', () => {
     assert.match(String(h.calls.at(-1)?.args[2]), /Could not wake `admin-manager`/);
   });
 
-  it('sans sleeper (deps absentes) : reponse d avant pour un nom inconnu', async () => {
+  it('sans sleeper (deps absentes) : un nom inconnu fait partie du message, qui va a claap-agent', async () => {
     const h = harness({ panes: live });
     await h.mention('admin-manager go');
-    assert.equal(h.sent.length, 0);
-    assert.match(String(h.calls.at(-1)?.args[2]), /^No session named `admin-manager`\.\nAvailable: `admin`, `claap-agent`$/);
+    assert.equal(h.sent.length, 1);
+    assert.equal(h.sent[0]?.paneId, 2);
+    assert.match(h.sent[0]?.text ?? '', /^admin-manager go\n\n\[Slack, from Robin/);
   });
 });
 
