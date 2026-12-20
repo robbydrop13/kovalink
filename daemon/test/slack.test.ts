@@ -163,6 +163,16 @@ describe('slack: @kova sans nom de session -> claap-agent', () => {
     assert.equal((parseCommand(`<@${BOT}> Claap-Agent go`, BOT, route()) as { session: string }).session, 'Claap-Agent');
     assert.equal((parseCommand(`<@${BOT}> perso go`, BOT, route()) as { session: string }).session, 'perso');
     assert.equal((parseCommand(`<@${BOT}> hiring-02 go`, BOT, route(['hiring-02'])) as { session: string }).session, 'hiring-02');
+    assert.equal((parseCommand(`<@${BOT}> hiring-0 go`, BOT, route(['hiring-02'])) as { session: string }).session, 'hiring-0');
+    // Mot courant debut d'une session endormie (cas reel du 20/12 : windows-parity, product-updates endormies).
+    const sleepy = route(['windows-parity', 'product-updates']);
+    assert.deepEqual(parseCommand(`<@${BOT}> windows build is broken`, BOT, sleepy), {
+      kind: 'send',
+      session: 'claap-agent',
+      message: 'windows build is broken',
+    });
+    assert.equal((parseCommand(`<@${BOT}> product feedback de Tal`, BOT, sleepy) as { session: string }).session, 'claap-agent');
+    assert.equal((parseCommand(`<@${BOT}> product-updates go`, BOT, sleepy) as { session: string }).session, 'product-updates');
     assert.equal((parseCommand(`<@${BOT}> perso-agnet go`, BOT, route()) as { session: string }).session, 'perso-agnet');
     assert.deepEqual(parseCommand(`<@${BOT}> perso-agent`, BOT, route()), { kind: 'send', session: 'perso-agent', message: '' });
     assert.deepEqual(parseCommand(`<@${BOT}>`, BOT, route()), { kind: 'list' });

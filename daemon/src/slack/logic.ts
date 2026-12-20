@@ -121,8 +121,10 @@ export const DEFAULT_SESSION = 'claap-agent';
 
 /**
  * Le premier mot nomme-t-il une session ? Nom exact (session ou titre, vivante ou endormie)
- * toujours ; prefixe (unique ou ambigu) seulement a partir de 3 lettres, pour qu'un mot court
- * du message (« a », « le ») ne soit pas pris pour `admin-manager` ou `lemlist-*`.
+ * toujours. Prefixe (unique ou ambigu) d'une session vivante a partir de 3 lettres, pour qu'un
+ * mot court du message (« a », « le ») ne soit pas pris pour `admin-manager`. Prefixe d'une
+ * session endormie seulement s'il porte un tiret ou un chiffre (`admin-ma`, `hiring-0`) : elles
+ * sont des dizaines et un mot courant (« windows », « product ») en serait souvent le debut.
  */
 export function namesSession(word: string, panes: readonly Pane[], asleep: readonly string[]): boolean {
   const q = word.trim().toLowerCase();
@@ -132,8 +134,9 @@ export function namesSession(word: string, panes: readonly Pane[], asleep: reado
   );
   if (exact) return true;
   if (q.length < 3) return false;
-  const r = resolveTarget(word, panes, asleep);
+  const r = resolveSession(word, panes);
   if (r.ok || r.reason !== 'none') return true;
+  if (/[-\d]/.test(q) && asleep.some((n) => n.toLowerCase().startsWith(q))) return true;
   // Faute de frappe sur un nom (`perso-agnet`) : reste un nom inconnu, la reponse liste les
   // sessions, plutot que de partir chez claap-agent.
   if (q.length < 5) return false;

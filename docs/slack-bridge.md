@@ -23,7 +23,8 @@ In a DM to the bot, the `@kova` prefix is optional (`claap-agent regarde mes mai
   (`/rename`), then the Kova pane title, case-insensitive; a unique prefix also works.
   Ambiguous name: the bot replies with the available names.
 - No session named: when the first word is not a session (exact name, live or asleep;
-  prefix of 3 letters or more), the whole text goes to `claap-agent` (Robin, 20/12/2026).
+  prefix of 3 letters or more of a live session; prefix of an asleep one only with a hyphen
+  or a digit, `hiring-0`), the whole text goes to `claap-agent` (Robin, 20/12/2026).
   A first word within 2 typos of a known name (`perso-agnet`) is still an unknown name:
   the bot replies with the available names instead of sending it to `claap-agent`.
   `@kova` alone or `@kova list` still lists the sessions.
